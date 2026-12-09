@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# frankmd — open one markdown file in the running FrankMD server.
+#
+#   frankmd notes/idea.md      # inside the notes folder: opens it in place
+#   frankmd ~/elsewhere/x.md   # outside: edits a copy in the notes folder,
+#                              # then copies your edits back when you press Enter
+#
+# Env: FRANKMD_NOTES (host notes folder), FRANKMD_URL (server base URL).
+set -euo pipefail
+
+NOTES="${FRANKMD_NOTES:-/srv/appdata/frankmd/notes}"
+BASE="${FRANKMD_URL:-http://127.0.0.1:7591}"
+STAGE_DIR="_open"   # where outside files are staged, inside the notes folder
+
+die() { echo "[frankmd] $*" >&2; exit 1; }
+
+[[ $# -eq 1 ]] || die "usage: frankmd <file.md>"
+[[ "$1" == *.md ]] || die "not a .md file: $1"
+[[ -f "$1" ]] || die "no such file: $1"
+curl -fs -o /dev/null --max-time 3 "$BASE/up" || die "FrankMD is not answering at $BASE (docker ps | grep frankmd)"
+
+file="$(realpath "$1")"
+notes="$(realpath "$NOTES")"
+
+open_url() {
+  local rel="$1" url
+  url="$BASE/notes/$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1]))' "$rel")"
+  echo "[frankmd] $url"
+  if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] && command -v xdg-open >/dev/null; then
+    xdg-open "$url" >/dev/null 2>&1 &
+    disown
+  fi
+}
+
+# Case 1: the file already lives in the notes folder.
+if [[ "$file" == "$notes"/* ]]; then
+  open_url "${file#"$notes"/}"
+  exit 0
+fi
+
+# Case 2: outside file. Stage a copy, edit it there, bring the edits back.
+mkdir -p "$notes/$STAGE_DIR"
+name="$(basename "$file" .md)-$(printf '%s' "$file" | sha1sum | cut -c1-6).md"
+copy="$notes/$STAGE_DIR/$name"
+[[ -e "$copy" ]] && die "a staged copy already exists (another frankmd session?): $copy"
+
+cp "$file" "$copy"
+orig_sum="$(sha1sum < "$file")"
+
+on_abort() {
+  echo
+  echo "[frankmd] aborted: nothing copied back. Your staged copy is kept at:"
+  echo "           $copy"
+  exit 130
+}
+trap on_abort INT TERM
+
+open_url "$STAGE_DIR/$name"
+echo "[frankmd] editing a COPY of $file"
+read -r -p "[frankmd] press Enter when done to copy the edits back (Ctrl+C keeps the copy)… " _ || true
+trap - INT TERM
+
+if [[ "$(sha1sum < "$copy")" == "$orig_sum" ]]; then
+  rm -f "$copy"
+  echo "[frankmd] no changes."
+elif [[ "$(sha1sum < "$file")" != "$orig_sum" ]]; then
+  echo "[frankmd] CONFLICT: $file changed on disk while you edited. Nothing overwritten." >&2
+  echo "           your edits are at: $copy" >&2
+  exit 1
+else
+  cat "$copy" > "$file"   # write in place: keeps the original's permissions and inode
+  rm -f "$copy"
+  echo "[frankmd] edits saved to $file"
+fi
+rmdir "$notes/$STAGE_DIR" 2>/dev/null || true
